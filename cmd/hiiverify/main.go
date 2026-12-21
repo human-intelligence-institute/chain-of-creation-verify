@@ -69,8 +69,12 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		if err := ingest(raw, index, resolver); err != nil {
+		known, err := ingest(raw, index, resolver)
+		if err != nil {
 			return fmt.Errorf("%s: %w", filepath.Base(p), err)
+		}
+		if !known {
+			fmt.Fprintf(os.Stderr, "hiiverify: skipped %s: not an attestation or identity binding\n", filepath.Base(p))
 		}
 	}
 
@@ -104,32 +108,35 @@ func run() error {
 
 // ingest decodes a leaf and routes it: attestations populate the provenance
 // index; identity bindings are added to the resolver (when one is configured).
-func ingest(raw []byte, index *provenance.Index, resolver *identity.Resolver) error {
+// Every other kind, including ones this build has never heard of, says nothing
+// about a work's provenance chain. Leaf kinds are additive (spec §3), so those
+// are skipped, reported by known=false, rather than treated as an error.
+func ingest(raw []byte, index *provenance.Index, resolver *identity.Resolver) (known bool, err error) {
 	kind, err := leaf.PeekKind(raw)
 	if err != nil {
-		return err
+		return false, err
 	}
 	switch kind {
 	case leaf.KindAttestation:
 		att, err := leaf.UnmarshalAttestation(raw)
 		if err != nil {
-			return err
+			return false, err
 		}
 		index.Add(att, 0)
 	case leaf.KindIdentityBinding:
 		b, err := leaf.UnmarshalIdentityBinding(raw)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if resolver != nil {
 			if err := resolver.Add(b); err != nil {
-				return err
+				return false, err
 			}
 		}
 	default:
-		return errors.New("unknown leaf kind")
+		return false, nil
 	}
-	return nil
+	return true, nil
 }
 
 func collectPaths(files stringList, dir string) ([]string, error) {

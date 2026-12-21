@@ -26,6 +26,23 @@ type LeafResult struct {
 	EventType      string               `json:"event_type,omitempty"`
 	CreatorID      string               `json:"creator_id,omitempty"` // bindings only
 	Content        *verify.ContentMatch `json:"content,omitempty"`
+	AnchorBatch    *AnchorBatchInfo     `json:"anchor_batch,omitempty"` // anchor batches only
+}
+
+// AnchorBatchInfo is the content of an AnchorBatch leaf. Hashes and keys are hex.
+//
+// VerifyLeaf only checks the leaf's signature against the key inside the leaf.
+// Before relying on a batch, compare IssuerPubKey with a pinned identity root and
+// prove the leaf is in the log. Hour and IssuedAt are HII's own statements about
+// time. See docs/verification-spec.md §13.
+type AnchorBatchInfo struct {
+	SchemaVersion uint32 `json:"schema_version"`
+	Hour          uint64 `json:"hour"`
+	Count         uint32 `json:"count"`
+	MerkleRoot    string `json:"merkle_root"`
+	ArtifactHash  string `json:"artifact_hash"`
+	IssuedAt      uint64 `json:"issued_at"`
+	IssuerPubKey  string `json:"issuer_pubkey"`
 }
 
 // VerifyLeaf decodes a raw leaf, verifies its signature, and — for an
@@ -75,6 +92,27 @@ func VerifyLeaf(rawLeaf, rawBytes, text []byte) (LeafResult, error) {
 			SignatureValid: b.Verify(),
 			LeafHash:       hex.EncodeToString(lh[:]),
 			CreatorID:      b.CreatorID,
+		}, nil
+
+	case leaf.KindAnchorBatch:
+		b, err := leaf.UnmarshalAnchorBatch(rawLeaf)
+		if err != nil {
+			return LeafResult{}, err
+		}
+		lh := b.LeafHash()
+		return LeafResult{
+			Kind:           "anchor_batch",
+			SignatureValid: b.Verify(),
+			LeafHash:       hex.EncodeToString(lh[:]),
+			AnchorBatch: &AnchorBatchInfo{
+				SchemaVersion: b.SchemaVersion,
+				Hour:          b.Hour,
+				Count:         b.Count,
+				MerkleRoot:    hex.EncodeToString(b.MerkleRoot[:]),
+				ArtifactHash:  hex.EncodeToString(b.ArtifactHash[:]),
+				IssuedAt:      b.IssuedAt,
+				IssuerPubKey:  hex.EncodeToString(b.IssuerPubKey[:]),
+			},
 		}, nil
 
 	default:

@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"testing"
 	"time"
 
@@ -122,5 +123,46 @@ func TestVerifyLeafIdentityBinding(t *testing.T) {
 	}
 	if res.Kind != "identity_binding" || !res.SignatureValid || res.CreatorID != "creator-x" {
 		t.Fatalf("unexpected binding result: %+v", res)
+	}
+}
+
+func TestVerifyLeafAnchorBatch(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	b := &leaf.AnchorBatch{
+		SchemaVersion: 1, Hour: 499390, Count: 3,
+		MerkleRoot: [32]byte{0xaa}, ArtifactHash: leaf.Hash{0xbb}, IssuedAt: 1797807900000,
+	}
+	b.Sign(priv)
+	res, err := VerifyLeaf(b.Marshal(), []byte("media is irrelevant to a batch"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lh := b.LeafHash()
+	if res.Kind != "anchor_batch" || !res.SignatureValid || res.LeafHash != hex.EncodeToString(lh[:]) || res.Content != nil {
+		t.Fatalf("result = %+v", res)
+	}
+	want := AnchorBatchInfo{
+		SchemaVersion: 1, Hour: 499390, Count: 3,
+		MerkleRoot:   hex.EncodeToString(b.MerkleRoot[:]),
+		ArtifactHash: hex.EncodeToString(b.ArtifactHash[:]),
+		IssuedAt:     1797807900000, IssuerPubKey: hex.EncodeToString(pub),
+	}
+	if res.AnchorBatch == nil || *res.AnchorBatch != want {
+		t.Fatalf("anchor batch = %+v, want %+v", res.AnchorBatch, want)
+	}
+
+	raw := b.Marshal()
+	raw[10] ^= 1
+	if res, err := VerifyLeaf(raw, nil, nil); err != nil || res.SignatureValid {
+		t.Fatalf("tampered batch: %+v, %v", res, err)
+	}
+	if _, err := VerifyLeaf(raw[:len(raw)-1], nil, nil); err == nil {
+		t.Fatal("accepted a truncated batch")
+	}
+}
+
+func TestVerifyLeafUnknownKindIsAnError(t *testing.T) {
+	if _, err := VerifyLeaf([]byte{200, 1, 2, 3}, nil, nil); err == nil {
+		t.Fatal("a leaf of an unknown kind cannot be verified, so it must not get a result")
 	}
 }
