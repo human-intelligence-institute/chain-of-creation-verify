@@ -327,3 +327,33 @@ func TestIndeterminateAlwaysCarriesAReason(t *testing.T) {
 		})
 	}
 }
+
+// Leaf kinds are additive: batches, and kinds that do not exist yet, must not
+// change a status verdict wherever they sit in the log.
+func TestOtherLeafKindsDoNotAffectTheVerdict(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	art := artifactJSON(1, withdrawnLeaf)
+	anchor := &leaf.StatusAnchor{SchemaVersion: 1, ArtifactVersion: 1, ArtifactHash: leaf.Hash(blake3.Sum256(art)), IssuedAt: 1}
+	anchor.Sign(priv)
+	batch := &leaf.AnchorBatch{SchemaVersion: 1, Hour: 499390, Count: 1, IssuedAt: 2}
+	batch.Sign(priv)
+
+	others := [][]byte{batch.Marshal(), {4}, {200, 1, 2, 3}, {}}
+	leaves := append(append(append([][]byte{}, others...), anchor.Marshal()), others...)
+	roots := [][32]byte{anchor.IssuerPubKey}
+	f := &fakeFetcher{bundles: map[uint64][][]byte{0: leaves}, artifacts: map[uint64][]byte{1: art}}
+	if v, _, r, _ := Resolve(f, withdrawnLeaf, uint64(len(leaves)), roots); v != VerdictWithdrawn {
+		t.Errorf("withdrawn leaf: %v (%v)", v, r)
+	}
+	if v, _, r, _ := Resolve(f, onlyInV2, uint64(len(leaves)), roots); v != VerdictVerified {
+		t.Errorf("other leaf: %v (%v)", v, r)
+	}
+	// With no status anchor at all, a batch must not count as an untrusted one.
+	f = &fakeFetcher{bundles: map[uint64][][]byte{0: others}}
+	if v, _, r, _ := Resolve(f, withdrawnLeaf, uint64(len(others)), roots); v != VerdictVerified {
+		t.Errorf("no anchors: %v (%v)", v, r)
+	}
+}

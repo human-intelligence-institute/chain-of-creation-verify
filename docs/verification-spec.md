@@ -1,4 +1,4 @@
-# chain-of-creation — Verification Specification (v1.2)
+# chain-of-creation — Verification Specification (v1.3)
 
 This document is the **public contract** for independently verifying a
 chain-of-creation record. It describes the byte-exact formats and algorithms a
@@ -18,7 +18,9 @@ an alternative to porting this document, never a prerequisite. The pinned trust 
 > proves the leaf is **committed in the published log**; the §9 identity check proves
 > **which creator HII vouched the signing key for** at submission time; the §12 status
 > check reports whether **HII has since withdrawn** the certification. A verifier must
-> perform §12 before presenting a record as verified.
+> perform §12 before presenting a record as verified. §13 covers **anchor batches**,
+> which commit the log to the state of a document while it was being written; checking
+> them is optional and no certification verdict depends on them.
 
 ## 1. Trust model — what each check is worth
 
@@ -54,7 +56,7 @@ A decoder reads fields in order and must reject trailing bytes (strict round-tri
 ## 3. Leaf formats
 
 A leaf begins with a `u8` **kind tag**: `1` = Attestation, `2` = IdentityBinding,
-`3` = StatusAnchor. Kinds are **additive**: a reader that does not recognise a tag
+`3` = StatusAnchor, `4` = AnchorBatch. Kinds are **additive**: a reader that does not recognise a tag
 skips the leaf, and leaves written before a kind existed keep decoding unchanged.
 
 ### 3.1 Attestation (kind = 1)
@@ -119,6 +121,22 @@ The artifact itself carries **no signature of its own**. Its authenticity is
 transitive from this leaf, which is both signed and committed to the append-only
 log — one signature, in one place, covered by the log's tamper-evidence.
 
+### 3.4 AnchorBatch (kind = 4)
+
+HII-signed commitment to one hour's document anchors (§13). Always 185 bytes.
+
+| # | Field | Shape | Notes |
+|---|-------|-------|-------|
+| 1 | kind | `u8` | `4` |
+| 2 | SchemaVersion | `u32` | `1` |
+| 3 | Hour | `u64` | `floor(unix ms / 3600000)` of the anchors in the batch |
+| 4 | Count | `u32` | number of anchors, at least 1 |
+| 5 | MerkleRoot | `fixed(32)` | RFC6962 (SHA-256) root over the anchors' leaf hashes (§13.2) |
+| 6 | ArtifactHash | `fixed(32)` | BLAKE3-256 over the batch artifact **as published** (§13.3) |
+| 7 | IssuedAt | `u64` | unix milliseconds |
+| 8 | IssuerPubKey | `fixed(32)` | HII identity-root key, as in §3.2 and §3.3 |
+| 9 | IssuerSignature | `fixed(64)` | Ed25519 over the signing payload (§4) |
+
 ## 4. Signatures (Ed25519)
 
 Signatures are **domain-separated**: the payload begins with a `var` domain string so
@@ -144,6 +162,11 @@ empty. Verify with `Ed25519.Verify(SignerPubKey, payload, Signature)`.
 `ArtifactHash (fixed32)`, `IssuedAt (u64)`, `IssuerPubKey (fixed32)`. Verify
 against `IssuerSignature`. The distinct domain is what stops a status signature
 being replayed as an IdentityBinding, given both are made with the identity-root key.
+
+**AnchorBatch signing payload** (domain `coc-anchor-batch-v1`), in order:
+`domain (var)`, `SchemaVersion (u32)`, `Hour (u64)`, `Count (u32)`,
+`MerkleRoot (fixed32)`, `ArtifactHash (fixed32)`, `IssuedAt (u64)`,
+`IssuerPubKey (fixed32)`. Verify against `IssuerSignature`.
 
 ## 5. Content hashing
 
@@ -537,9 +560,13 @@ log error, and §12 specifies how to avoid it.
 
 ## 10. Versioning
 
-This spec is **v1.2**.
+This spec is **v1.3**.
 
-Revision **1.2 changes no algorithm, threshold, or wire format.** It corrects statements
+Revision **1.3 adds the `AnchorBatch` leaf** (§3.4) and anchor batches (§13). It changes no
+existing algorithm, threshold, format or verdict: a verifier written against v1.2 skips the
+new kind, as §3 requires, and remains conforming.
+
+Revision **1.2 changed no algorithm, threshold, or wire format.** It corrects statements
 this document made about itself: that the reference implementation was unpublished (it is
 published, Apache-2.0), and that `phash-dct-64` digests are bit-exact when produced by that
 reference (they are not, for degenerate images — §6.2). A verifier written against v1.1
@@ -728,6 +755,136 @@ image, or PDF asserting a past verification to someone who never runs a verifier
 Nothing in this specification addresses that; it is a property of how a result is
 presented, not of how it is computed.
 
+## 13. Anchor batches
+
+While a document is being written, a certifier can send HII an **anchor**: a short
+statement of the document's edit ledger at that moment. HII collects the anchors it
+receives in each hour into a Merkle tree and commits the root to the log in an
+`AnchorBatch` leaf (§3.4). A creator can later show that a given ledger state was
+committed to the log in that batch.
+
+A certification does not need anchors, and a record without them is not suspect.
+
+### 13.1 Anchor leaf data and leaf hash
+
+The leaf data is 110 bytes, integers big-endian:
+
+| # | Field | Shape | Notes |
+|---|-------|-------|-------|
+| 1 | prefix | 14 bytes | ASCII `hii-anchor-v1` followed by a line feed (`0x0a`) |
+| 2 | doc_id | `fixed(32)` | identifier of the document |
+| 3 | seq | `u64` | zero-based index of the anchored ledger record |
+| 4 | head | `fixed(32)` | the ledger's hash-chain value at that record |
+| 5 | len | `u64` | document length there, in UTF-16 code units |
+| 6 | sim | `fixed(8)` | `simhash64-v1` (§6.3) of the text there |
+| 7 | t_server | `u64` | when HII received the anchor, unix milliseconds |
+
+The leaf hash is the RFC6962 one: `SHA-256(0x00 || leaf data)`.
+
+### 13.2 The tree
+
+The leaf hashes of a batch are **distinct** and sorted in **ascending** byte order. The root
+is the RFC6962 Merkle tree hash over them in that order, with interior nodes
+`SHA-256(0x01 || left || right)` and each split at the largest power of two smaller than
+the number of leaves. The root of a single leaf is its leaf hash. There are no empty
+batches: an hour with no anchors has no leaf.
+
+This tree is separate from the log's own tree (§8). An anchor's **position in the batch**
+and the batch's **index in the log** are different numbers.
+
+### 13.3 The batch artifact
+
+HII publishes the list of leaf hashes at `<read base URL>/anchor-batch/<Hour>.json`:
+
+```json
+{"count":<u32>,"hour":<u64>,"leaves":["<64 lowercase hex>",...],"root":"<64 lowercase hex>"}
+```
+
+It is compact JSON, with the keys in the order shown and no trailing newline. It contains
+nothing else about any document. HII never replaces it, and any change is detectable from
+`ArtifactHash`. As in §12.1, a verifier **MUST** hash the bytes exactly as received.
+
+The number of anchors in each hour is therefore **public**, both here and as `Count` in the
+leaf.
+
+The artifact is not needed to check an anchor whose inclusion proof is at hand. It lets a
+verifier recompute the root, or build a proof that it was not given.
+
+### 13.4 Procedure
+
+Given an anchor (the fields of §13.1), its position in the batch, its inclusion proof, the
+`AnchorBatch` leaf and that leaf's log index, a verifier:
+
+1. Decodes the leaf. It **MUST** reject a `SchemaVersion` it does not know and a `Count` of 0.
+2. Checks that `IssuerPubKey` is a **pinned** identity root (§11) and that
+   `IssuerSignature` verifies.
+3. Proves the leaf is in the log (§8.3).
+4. Checks that `floor(t_server / 3600000)` equals `Hour`.
+5. Computes the anchor's leaf hash **from the anchor's fields**, and verifies the RFC6962
+   inclusion proof for (position, `Count`) against `MerkleRoot`. A leaf hash supplied by
+   someone else **MUST NOT** be used in its place: it could be an interior node.
+
+If the proof is not available, a verifier may instead fetch the artifact, check its BLAKE3
+hash against `ArtifactHash`, check that its leaves are sorted, distinct, `Count` in number
+and give `MerkleRoot`, and find the leaf hash among them.
+
+To tie the anchor to a document, a verifier also needs the document's ledger, and must find
+`head` at record `seq` of it. That check is outside this section.
+
+The log is expected to hold at most one batch for an hour, but a verifier **MUST NOT** rely
+on that. Each batch leaf stands on its own, and an anchor is checked against the leaf that
+its evidence names.
+
+### 13.5 What a batch does and does not prove
+
+A successful check proves that **HII committed to this exact anchor before it signed the
+checkpoint that covers the batch**. Within that log, HII cannot afterwards change, remove
+or back-date the anchor without contradicting the checkpoint.
+
+It does **not** prove:
+
+- **The time, independently of HII.** `t_server`, `Hour` and `IssuedAt` are HII's own
+  statements, and so is the moment at which HII signed a checkpoint. An independent "no
+  later than" needs a checkpoint cosigned by a **witness** outside HII, whose cosignature
+  carries its own time. Witnessing is **not in force** (§11.5). Until it is, a verifier
+  **MUST NOT** present the time of a batch as independently verified.
+- **That everybody sees the same log.** Without witnesses, HII could show different logs to
+  different audiences (§8.4).
+- **Anything about who wrote the document, or how.** An anchor commits to a ledger state. It
+  does not certify it, and it is not evidence of human authorship on its own.
+- **That a missing anchor means anything.** Anchoring is optional and can fail, for example
+  when the writer is offline.
+
+### 13.6 Vectors
+
+An anchor, with its leaf hash:
+
+| Field | Value |
+|-------|-------|
+| doc_id | `01c5242e02204d297b0c03389b00283505e5d3c6b00a03bead5b876eebbedfc7` |
+| seq | `3` |
+| head | `426e7cb576694366b5e1235cfbb59d6c436e894ec7b088fdf93874c4f54c437d` |
+| len | `22` |
+| sim | `0123456789abcdef` |
+| t_server | `1797805160000` (hour `499390`) |
+| **leaf hash** | `14790596ef18fca818a0cb90e4ea3abdca5959bed0390424d8fae5dea471d3ab` |
+
+A batch of three for that hour, with the anchor at position 0. The artifact's exact bytes:
+
+```
+{"count":3,"hour":499390,"leaves":["14790596ef18fca818a0cb90e4ea3abdca5959bed0390424d8fae5dea471d3ab","96a296d224f285c67bee93c30f8a309157f0daa35dc5b87e410b78630a09cfc7","b413f47d13ee2fe6c845b2ee141af81de858df4ec549a58b7970bb96645bc8d2"],"root":"dbf374f6430ae4ce03b03081970563703334a661be0be452605837c5f30aa554"}
+```
+
+| Value | Expected |
+|-------|----------|
+| `MerkleRoot` | `dbf374f6430ae4ce03b03081970563703334a661be0be452605837c5f30aa554` |
+| Inclusion proof for position 0, sibling first | `96a296d224f285c67bee93c30f8a309157f0daa35dc5b87e410b78630a09cfc7`, `b413f47d13ee2fe6c845b2ee141af81de858df4ec549a58b7970bb96645bc8d2` |
+| `ArtifactHash` (BLAKE3-256 of the bytes above) | `00ce38b393d02a1c04f9046dba8d0a812d97ef852c91d30a34e1ee939dca135f` |
+| `AnchorBatch` leaf, base64, signed with the §7 revocation seed, `IssuedAt` `1797807900000` | `BAAAAAEAAAAAAAeevgAAAAPb83T2QwrkzgOwMIGXBWNwMzSmYb4L5FJgWDfF8wqlVADOOLOT0CocBPkEbbqNCoEtl++FLJHTCjTh7pOdyhNfAAABopWzhWB5tVYuj+ZU+UB4sRLoqYunkB+FOuaVvtfg45ELrQSWZKqdDknlluYrcb6zKn+PqLeHdMEVitQP+G7PLbXhXoPjwyoqbcXDid0XBkA1YbN0pHv42Mq3+clUEfuEhagHowY=` |
+
+Roots and proofs for batches of 1, 2, 3, 5 and 8 leaves are in the reference repository, in
+`pkg/anchorbatch/testdata/vectors.json`.
+
 ## Appendix A. Implementation index (internal)
 
 The sections above deliberately contain no source-tree paths, so the body stays readable
@@ -750,6 +907,7 @@ reader CAN open them.
 | §8 Log inclusion | `pkg/cocverify/inclusion.go` |
 | §9 Identity resolution | `pkg/cocverify/identity.go` |
 | §12 Revocation and status | `pkg/leaf/status.go`, `pkg/status/`, `pkg/cocverify/status.go` |
+| §3.4, §13 Anchor batches | `pkg/leaf/anchorbatch.go`, `pkg/anchorbatch/` |
 | Frozen leaf corpus | `pkg/cocverify/testdata/corpus/`, `cmd/gencorpus` |
 | §11 Trust anchors | `cmd/hiipub` derives them; served as `config.json` |
 

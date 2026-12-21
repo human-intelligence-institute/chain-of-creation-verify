@@ -25,6 +25,10 @@ to the transparency log. A verdict produced without it covers content matching o
 
 - `pkg/cocverify` — the stable public verification API (offline leaf/signature/content
   checks; wraps `internal/verify`).
+- `pkg/anchorbatch` — checks document anchors against the hourly batches committed to the
+  log (spec §13): leaf hashes, Merkle root, inclusion proofs and the published artifact. A
+  batch shows what HII had committed to by a given checkpoint. It is not yet independent
+  evidence of *when*, because no checkpoint witness is in force.
 - `pkg/attest`, `pkg/fuzzy`, `pkg/identity`, `pkg/leaf`, `pkg/status` — supporting packages
   (leaf construction, fuzzy digest algorithms, identity resolution, leaf encoding, revocation
   status) exported for HII's own cross-repo use.
@@ -71,6 +75,10 @@ sh web/build.sh
 This produces `web/cocverify.wasm` and stages `wasm_exec.js` next to it; serve `web/` over
 HTTP (not `file://`) to load it.
 
+The page has a Content-Security-Policy that names its inline script by hash. After changing
+that script, run `go test ./cmd/wasmverify`: it prints the new hash, and runs the page in a
+headless Chrome if one is installed (`CHROME` can name the binary).
+
 ### A note on `web/config.json`
 
 The browser verifier fetches `config.json` at load time for its pinned trust anchors
@@ -82,17 +90,18 @@ live trust anchor; obtain current anchors from HII directly.
 
 ## Reproducing the golden vectors
 
-`pkg/fuzzy/golden_test.go` and `pkg/status/golden_test.go` freeze the exact wire output of
+`pkg/fuzzy/golden_test.go`, `pkg/status/golden_test.go` and
+`pkg/anchorbatch/anchorbatch_test.go` freeze the exact wire output of
 the published algorithms (`simhash64-v1` via `spec/simhash64-vectors.json`,
-`simhash-text-v1`, `phash-dct-64`) and the revocation status artifact. They are
+`simhash-text-v1`, `phash-dct-64`), the revocation status artifact and anchor batches. They are
 the machine-checkable half of the spec: a third-party reimplementation should reproduce
 these digests byte-for-byte. Run them with:
 
 ```sh
-go test ./pkg/fuzzy/... ./pkg/status/... -run Golden -v
+go test ./pkg/fuzzy/... ./pkg/status/... ./pkg/anchorbatch/... -run Golden -v
 ```
 
-A full test run (`go test ./...`) exercises all eight packages, including the WebAssembly
+A full test run (`go test ./...`) exercises every package, including the WebAssembly
 build's parity test against the same golden vectors (`wasm_parity_test.go`).
 
 ## The frozen leaf corpus

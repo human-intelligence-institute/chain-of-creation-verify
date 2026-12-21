@@ -1,6 +1,6 @@
-// Package leaf defines the two opaque leaf types stored in the transparency
-// log — Attestation (a signed provenance event) and IdentityBinding — together
-// with their deterministic, canonical wire encoding.
+// Package leaf defines the opaque leaf types stored in the transparency log —
+// Attestation (a signed provenance event), IdentityBinding, StatusAnchor and
+// AnchorBatch — together with their deterministic, canonical wire encoding.
 //
 // Tessera treats these bytes as opaque and computes its own RFC6962 Merkle leaf
 // hash over them. The canonical encoding here exists for two independent
@@ -22,6 +22,7 @@ const (
 	KindAttestation     LeafKind = 1
 	KindIdentityBinding LeafKind = 2
 	KindStatusAnchor    LeafKind = 3
+	KindAnchorBatch     LeafKind = 4
 )
 
 // encoder builds a canonical byte string. Integers are big-endian; variable

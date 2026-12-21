@@ -35,6 +35,9 @@ jobs:
       - run: go vet ./...
       - run: go build ./...
       - run: go test -race ./...
+        env:
+          # Fail rather than skip if the runner has no Chrome for the page tests.
+          COC_REQUIRE_BROWSER: "1"
 
   wasm-parity:
     # Run the golden vectors compiled to GOOS=js/GOARCH=wasm. This proves the
@@ -65,7 +68,7 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: Golden vectors under js/wasm
-        run: PATH="$PATH:$(go env GOROOT)/lib/wasm" GOOS=js GOARCH=wasm go test -v ./pkg/fuzzy/ ./pkg/status/ ./pkg/cocverify/ -run Golden
+        run: PATH="$PATH:$(go env GOROOT)/lib/wasm" GOOS=js GOARCH=wasm go test -v ./pkg/fuzzy/ ./pkg/status/ ./pkg/cocverify/ ./pkg/anchorbatch/ -run Golden
       - name: WASM verifier builds
         run: GOOS=js GOARCH=wasm go build -o /tmp/cocverify.wasm ./cmd/wasmverify
 

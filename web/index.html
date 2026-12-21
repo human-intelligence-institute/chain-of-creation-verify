@@ -3,6 +3,10 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <!-- The hash is of the inline script below; a test in cmd/wasmverify prints the new
+       value when the script changes. connect-src is wide because the log's read base
+       URL can be set by hand under Advanced. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'sha256-TuKjSECvCzbJgYM9y1XcomrxVPc2D/hu25pNP/5Whd8='; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https: http://localhost:* http://127.0.0.1:*; worker-src 'self'; base-uri 'none'; form-action 'none'" />
   <title>Chain-of-Creation Verifier</title>
   <style>
     :root{
@@ -614,48 +618,120 @@
     }
 
     // ---------- result model + rendering ----------
+    // Markup is only ever built with the safe`...` tag, which escapes every value
+    // put into it. The two exceptions are other safe`...` results and arrays, whose
+    // items follow the same rule. show() accepts nothing else, so a value that
+    // skips the tag is an error or visible text, never markup.
+    class Markup {
+      constructor(s) { this.s = s; }
+      toString() { return this.s; }
+    }
+    const ESCAPES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+    function toMarkup(v) {
+      if (v instanceof Markup) return v.s;
+      if (Array.isArray(v)) return v.map(toMarkup).join("");
+      return String(v ?? "").replace(/[&<>"']/g, (c) => ESCAPES[c]);
+    }
+    function safe(strings, ...values) {
+      return new Markup(strings.reduce((out, s, i) => out + toMarkup(values[i - 1]) + s));
+    }
+    function show(markup) {
+      if (!(markup instanceof Markup)) throw new TypeError("show() needs safe`...` markup");
+      output.innerHTML = markup.s;
+    }
+    function showProgress(text) {
+      show(safe`<p class="status" style="margin-top:24px">${text}</p>`);
+    }
+    function showError(lead, text) {
+      show(safe`<div class="err-box"><b>${lead}</b> ${text}</div>`);
+    }
+
     function krow(k, v, cls) {
-      return `<div class="krow"><div class="k">${k}</div><div class="v ${cls || ""}">${v}</div></div>`;
+      return safe`<div class="krow"><div class="k">${k}</div><div class="v ${cls || ""}">${v}</div></div>`;
+    }
+
+    // Times come from the leaf as unix milliseconds and can hold any 64-bit number,
+    // but Date covers only part of that range.
+    function utc(ms) {
+      const d = new Date(Number(ms));
+      return isNaN(d) ? "not a valid date" : d.toISOString().replace("T", " ").slice(0, 19) + " UTC";
+    }
+
+    // The event type is free text chosen by whoever signed the leaf. Anything but
+    // the published values is quoted and marked, so it cannot pass for page text.
+    const EVENT_TYPES = ["draft", "edit", "finalize", "publish"];
+    function eventType(t) {
+      if (!t) return "—";
+      return EVENT_TYPES.includes(t) ? t : `“${t}” (not a standard event type)`;
     }
 
     // Signature / record head. Content preserved from the original renderHead.
     function signatureCard(result) {
       const sig = result.signature_valid
-        ? `<span class="tag g">✓ valid</span>` : `<span class="tag r">✗ invalid</span>`;
-      let h = `<div class="cardtitle">Signature</div>`;
-      h += krow("Leaf kind", result.kind, "plain");
-      h += krow("Signature", sig, "");
-      h += krow("Leaf hash", result.leaf_hash, "");
+        ? safe`<span class="tag g">✓ valid</span>` : safe`<span class="tag r">✗ invalid</span>`;
+      const h = [safe`<div class="cardtitle">Signature</div>`];
+      h.push(krow("Leaf kind", result.kind, "plain"));
+      h.push(krow("Signature", sig, ""));
+      h.push(krow("Leaf hash", result.leaf_hash, ""));
       if (result.kind === "attestation") {
-        h += krow("Work ID", result.work_id || "—", "");
-        h += krow("Event", `seq ${result.event_seq || 0} · ${result.event_type || "—"}`, "plain");
+        h.push(krow("Work ID", result.work_id || "—", ""));
+        h.push(krow("Event", `seq ${result.event_seq || 0} · ${eventType(result.event_type)}`, "plain"));
       } else if (result.kind === "identity_binding") {
-        h += krow("Creator ID", result.creator_id || "—", "");
+        h.push(krow("Creator ID", result.creator_id || "—", ""));
+      } else if (result.kind === "anchor_batch") {
+        const b = result.anchor_batch;
+        h.push(krow("Hour", utc(b.hour * 3600000) + " (stated by the issuer)", "plain"));
+        h.push(krow("Anchors", String(b.count), "plain"));
+        h.push(krow("Merkle root", b.merkle_root, ""));
       }
       return h;
+    }
+
+    // Spec §13.4 step 2: a batch counts only if a pinned identity root signed it.
+    // The signature check alone proves nothing about who that was, because the key
+    // it uses is inside the leaf.
+    function issuerCard(batch, idRoot) {
+      const html = safe`<div class="cardtitle">Issuer</div>`;
+      const key = krow("Signed by", batch.issuer_pubkey, "");
+      const roots = idRoot.split(",").map((r) => r.trim().toLowerCase()).filter(Boolean);
+      if (!roots.length) {
+        return { state: "n", html: [html, key, safe`<div class="hint"><b>Not checked.</b> Provide the
+          identity-root key under Advanced to check that HII signed this batch.</div>`] };
+      }
+      if (!roots.every((r) => /^[0-9a-f]{64}$/.test(r))) {
+        return { state: "a", html: [html, key, safe`<div class="hint"><b>Could not be checked:</b> an
+          identity root under Advanced is not 64 hex characters.</div>`] };
+      }
+      if (!roots.includes(batch.issuer_pubkey)) {
+        return { state: "r", html: [html, key,
+          krow("Trusted", "✗ not a pinned identity root", "tag r"),
+          safe`<div class="hint">Anyone can sign a batch with a key of their own. This one is not
+            signed by a key this page trusts, so it says nothing on HII’s behalf.</div>`] };
+      }
+      return { state: "g", html: [html, key, krow("Trusted", "✓ a pinned identity root", "tag g")] };
     }
 
     // Your-file (content) check. Copy preserved verbatim from the original renderContent.
     function fileCard(c, extractNote) {
       if (!c) {
         return { state: "n", html:
-          `<div class="cardtitle">Your file</div>` +
-          `<div class="hint">No file provided — content was not checked. Add the work file
+          safe`<div class="cardtitle">Your file</div>
+          <div class="hint">No file provided — content was not checked. Add the work file
             (.docx / .pdf / .epub / .txt) above to test exact and fuzzy matches.</div>` };
       }
-      let html = `<div class="cardtitle">Your file</div>`;
-      html += krow("Algorithm", c.algorithm_id || "—", "");
+      const html = [safe`<div class="cardtitle">Your file</div>`];
+      html.push(krow("Algorithm", c.algorithm_id || "—", ""));
       let state, fileKind;
       if (c.exact_match) {
         state = "g"; fileKind = "exact";
-        html += krow("Exact match", "✓ byte-identical to the certified file", "tag g");
-        html += `<div class="hint">Cryptographically strong (exact hash over the raw file bytes). This file IS the certified bytes.</div>`;
+        html.push(krow("Exact match", "✓ byte-identical to the certified file", "tag g"));
+        html.push(safe`<div class="hint">Cryptographically strong (exact hash over the raw file bytes). This file IS the certified bytes.</div>`);
       } else {
-        html += krow("Exact match", "✗ not byte-identical", "plain");
+        html.push(krow("Exact match", "✗ not byte-identical", "plain"));
         if (extractNote) {
           state = "a"; fileKind = "skipped";
-          html += krow("Fuzzy match", "not run", "plain");
-          html += `<div class="hint">Fuzzy comparison was skipped: ${extractNote}. The exact (byte-identical) check above still ran.</div>`;
+          html.push(krow("Fuzzy match", "not run", "plain"));
+          html.push(safe`<div class="hint">Fuzzy comparison was skipped: ${extractNote}. The exact (byte-identical) check above still ran.</div>`);
         } else if (c.fuzzy_checked) {
           const within = c.fuzzy_match;
           // A fuzzy distance of ~0 means identical normalized content (e.g. the same text in a
@@ -674,18 +750,18 @@
             "identical; smaller is more similar. It counts as a match at or below the threshold " +
             "shown alongside it (0.15 for text, 0.1875 for images). Similarity is advisory, not proof.";
           const distanceText =
-            `<span class="explain" tabindex="0" title="${distanceHelp}">distance ${c.fuzzy_distance.toFixed(4)} / ${c.fuzzy_threshold.toFixed(4)}</span>`;
-          html += krow("Similarity",
-            `${sim !== null ? (sim * 100).toFixed(1) + "% · " : ""}${within ? "within" : "above"} threshold (${distanceText})`,
-            within ? (identical ? "tag g" : "tag a") : "tag r");
-          html += `<div class="hint">${identical
+            safe`<span class="explain" tabindex="0" title="${distanceHelp}">distance ${c.fuzzy_distance.toFixed(4)} / ${c.fuzzy_threshold.toFixed(4)}</span>`;
+          html.push(krow("Similarity",
+            safe`${sim !== null ? (sim * 100).toFixed(1) + "% · " : ""}${within ? "within" : "above"} threshold (${distanceText})`,
+            within ? (identical ? "tag g" : "tag a") : "tag r"));
+          html.push(safe`<div class="hint">${identical
             ? "Identical content to the certified work — the extracted text matches exactly. A different file format or minor formatting can still change the raw bytes, so this is a content match rather than byte-for-byte."
-            : "Advisory similarity, not proof. " + (within
-              ? "This file is <em>consistent with</em> the certified work (e.g. a reformatted or re-encoded copy) — it does not prove it is the same work."
-              : "This file does not closely match; a fuzzy non-match does not prove it is a different work.")}</div>`;
+            : within
+              ? safe`Advisory similarity, not proof. This file is <em>consistent with</em> the certified work (e.g. a reformatted or re-encoded copy) — it does not prove it is the same work.`
+              : "Advisory similarity, not proof. This file does not closely match; a fuzzy non-match does not prove it is a different work."}</div>`);
         } else if (c.note) {
           state = "a"; fileKind = "fuzzy";
-          html += krow("Fuzzy", c.note, "plain");
+          html.push(krow("Fuzzy", c.note, "plain"));
         } else {
           state = "a"; fileKind = "fuzzy";
         }
@@ -695,15 +771,13 @@
 
     // Log inclusion. Copy preserved from the original renderInclusion.
     function inclusionCard(inc, attempted) {
-      let html = `<div class="cardtitle">Published in the log</div>`;
+      const html = safe`<div class="cardtitle">Published in the log</div>`;
       if (!attempted) {
-        return { state: "n", html: html +
-          `<div class="hint"><b>Log inclusion not checked.</b> Provide a log index and the log
+        return { state: "n", html: safe`${html}<div class="hint"><b>Log inclusion not checked.</b> Provide a log index and the log
             configuration to confirm this record is actually published in the transparency log.</div>` };
       }
       if (inc && inc.error) {
-        return { state: "a", html: html +
-          `<div class="hint"><b>Inclusion check could not complete:</b> ${inc.error}<br>
+        return { state: "a", html: safe`${html}<div class="hint"><b>Inclusion check could not complete:</b> ${inc.error}<br>
             A failure here means the checkpoint could not be verified against the pinned key, or the log
             could not be reached — not that the record is necessarily absent.</div>` };
       }
@@ -711,44 +785,43 @@
         const witness = inc.cosignatures > 0
           ? `${inc.cosignatures} cosignature(s) present (not verified by this build)`
           : `⚠ not yet witnessed — split-view protection is pending`;
-        return { state: "g", html: html +
-          krow("Included", "✓ committed at index " + inc.index, "tag g") +
-          krow("Log", `${inc.tree_size}-entry tree · checkpoint signed by <code>${inc.origin}</code>`, "plain") +
-          `<div class="hint">Witness status: ${witness}.</div>` };
+        return { state: "g", html: [html,
+          krow("Included", "✓ committed at index " + inc.index, "tag g"),
+          krow("Log", safe`${inc.tree_size}-entry tree · checkpoint signed by <code>${inc.origin}</code>`, "plain"),
+          safe`<div class="hint">Witness status: ${witness}.</div>`] };
       }
-      return { state: "r", html: html +
-        krow("Included", "✗ NOT committed at index " + inc.index, "tag r") +
-        krow("Log", `${inc.tree_size}-entry tree · checkpoint signed by <code>${inc.origin}</code>`, "plain") +
-        `<div class="hint">Treat this record as unproven.</div>` };
+      return { state: "r", html: [html,
+        krow("Included", "✗ NOT committed at index " + inc.index, "tag r"),
+        krow("Log", safe`${inc.tree_size}-entry tree · checkpoint signed by <code>${inc.origin}</code>`, "plain"),
+        safe`<div class="hint">Treat this record as unproven.</div>`] };
     }
 
     // Identity resolution. Copy preserved from the original renderIdentity.
     function identityCard(id, attempted) {
-      let html = `<div class="cardtitle">Creator identity</div>`;
+      const html = safe`<div class="cardtitle">Creator identity</div>`;
       if (!attempted) {
-        return { state: "n", html: html +
-          `<div class="hint"><b>Identity not resolved.</b> Provide a binding index and the
+        return { state: "n", html: safe`${html}<div class="hint"><b>Identity not resolved.</b> Provide a binding index and the
             identity-root key to resolve the signing key to a creator.</div>` };
       }
       if (id && id.error) {
-        return { state: "a", html: html + `<div class="hint"><b>Identity check could not complete:</b> ${id.error}</div>` };
+        return { state: "a", html: safe`${html}<div class="hint"><b>Identity check could not complete:</b> ${id.error}</div>` };
       }
       if (id.resolved) {
         const kind = id.custodial
           ? "HII-custodial (HII holds the signing key)"
           : "self-managed (the creator holds the key)";
-        return { state: "g", html: html +
-          krow("Resolves to", id.creator_id, "") +
-          krow("Key type", kind, "plain") +
-          `<div class="hint">Resolved via an IdentityBinding committed at index ${id.binding_index}, signed by
+        return { state: "g", html: [html,
+          krow("Resolves to", id.creator_id, ""),
+          krow("Key type", kind, "plain"),
+          safe`<div class="hint">Resolved via an IdentityBinding committed at index ${id.binding_index}, signed by
             the pinned identity root. Proves HII vouched for this key→creator mapping at the attestation's
-            submission time and logged it.</div>` };
+            submission time and logged it.</div>`] };
       }
       const why = id.binding_included
         ? "the binding at that index does not authorize this signing key (or is signed by a non-pinned root)"
         : "the binding leaf at that index is not committed in the log";
-      return { state: "r", html: html +
-        krow("Resolves to", "✗ not resolved", "tag r") + `<div class="hint">${why}.</div>` };
+      return { state: "r", html: [html,
+        krow("Resolves to", "✗ not resolved", "tag r"), safe`<div class="hint">${why}.</div>`] };
     }
 
     // Similarity-check explainer, shown as an (i) after the "consistent copy" verdict.
@@ -761,35 +834,31 @@
     // is explicit that a verifier which cannot resolve status MUST report
     // INDETERMINATE rather than a clean pass.
     function statusCard(st, attempted) {
-      let html = `<div class="cardtitle">Withdrawal status</div>`;
+      const html = safe`<div class="cardtitle">Withdrawal status</div>`;
       if (!attempted) {
-        return { state: "n", html: html +
-          `<div class="hint"><b>Not checked.</b> Provide the log configuration under Advanced
+        return { state: "n", html: safe`${html}<div class="hint"><b>Not checked.</b> Provide the log configuration under Advanced
             to check whether HII has withdrawn this certification. Until it is checked, this
             record cannot be reported as verified.</div>` };
       }
       if (!st || st.error) {
-        return { state: "a", html: html +
-          `<div class="hint"><b>Could not be checked:</b> ${st && st.error ? st.error : "no result"}.
+        return { state: "a", html: safe`${html}<div class="hint"><b>Could not be checked:</b> ${st && st.error ? st.error : "no result"}.
             A record whose status cannot be resolved is not reported as verified.</div>` };
       }
       if (st.verdict === "WITHDRAWN") {
         const w = st.withdrawn || {};
-        const when = w.at
-          ? new Date(Number(w.at)).toISOString().replace("T", " ").slice(0, 19) + " UTC"
-          : "an unrecorded time";
-        return { state: "r", html: html +
-          krow("Status", "✗ withdrawn by HII", "tag r") +
-          krow("Withdrawn", when, "plain") +
-          `<div class="hint">HII has withdrawn this certification${w.reason ? ` (${w.reason})` : ""}.
+        const when = w.at ? utc(w.at) : "an unrecorded time";
+        return { state: "r", html: [html,
+          krow("Status", "✗ withdrawn by HII", "tag r"),
+          krow("Withdrawn", when, "plain"),
+          safe`<div class="hint">HII has withdrawn this certification${w.reason ? ` (${w.reason})` : ""}.
             The log entry itself is untouched and still validly signed — it records that HII
-            attested the work at the time. This says HII no longer stands behind it.</div>` };
+            attested the work at the time. This says HII no longer stands behind it.</div>`] };
       }
       if (st.verdict === "VERIFIED") {
-        return { state: "g", html: html +
-          krow("Status", "✓ not withdrawn", "tag g") +
-          `<div class="hint">Checked against the signed status artifact that the log itself
-            commits to. HII has not withdrawn this certification.</div>` };
+        return { state: "g", html: [html,
+          krow("Status", "✓ not withdrawn", "tag g"),
+          safe`<div class="hint">Checked against the signed status artifact that the log itself
+            commits to. HII has not withdrawn this certification.</div>`] };
       }
       // INDETERMINATE. The verdict alone is not actionable: "the log is
       // equivocating" and "your wifi dropped" are very different situations for
@@ -840,33 +909,34 @@
       };
       const why = WHY[st.indeterminate_reason];
       const detail = st.indeterminate_detail
-        ? `<div class="hint" style="opacity:.75">Detail: ${st.indeterminate_detail}</div>`
+        ? safe`<div class="hint" style="opacity:.75">Detail: ${st.indeterminate_detail}</div>`
         : "";
       if (!why) {
-        return { state: "a", html: html +
-          `<div class="hint"><b>Could not be determined.</b> Failing closed: this record is not
-            reported as verified.</div>` + detail };
+        return { state: "a", html: safe`${html}<div class="hint"><b>Could not be determined.</b> Failing closed: this record is not
+            reported as verified.</div>${detail}` };
       }
-      return { state: why.severity, html: html +
+      return { state: why.severity, html: [html,
         krow("Status",
              why.severity === "r" ? "✗ the log and the server disagree" : "could not be checked",
-             "tag " + why.severity) +
-        `<div class="hint"><b>${why.lead}</b> ${why.body}
-          <br><br>Failing closed: this record is <b>not</b> reported as verified.</div>` + detail };
+             "tag " + why.severity),
+        safe`<div class="hint"><b>${why.lead}</b> ${why.body}
+          <br><br>Failing closed: this record is <b>not</b> reported as verified.</div>`, detail] };
     }
 
-    const SIMILARITY_INFO = '<span class="info" tabindex="0" role="button" aria-label="What the similarity check means">i<span class="tip">The similarity check looks to see if the uploaded file is sufficiently similar to the certified file that they can reasonably be considered the same. This accounts for minor formatting differences or differing file types. For example: a doc and a pdf of the same content.</span></span>';
+    const SIMILARITY_INFO = safe`<span class="info" tabindex="0" role="button" aria-label="What the similarity check means">i<span class="tip">The similarity check looks to see if the uploaded file is sufficiently similar to the certified file that they can reasonably be considered the same. This accounts for minor formatting differences or differing file types. For example: a doc and a pdf of the same content.</span></span>`;
 
     // Aggregate the per-check states into one honest verdict.
     function computeHero(result, checks) {
       const by = {}; checks.forEach(c => { by[c.key] = c.state; });
       const fileCheck = checks.find(c => c.key === "file");
       const fileKind = fileCheck ? fileCheck.fileKind : null;
-      const sig = by.signature, incl = by.published, idn = by.identity, wdn = by.status;
+      const sig = by.signature, incl = by.published, idn = by.identity, wdn = by.status, iss = by.issuer;
 
       // Hard, definitive failures -> red.
       if (sig === "r") return { s:"r", g:"✕", title:"Could not verify",
         body:"The record’s signature is not valid — treat this record as unproven." };
+      if (iss === "r") return { s:"r", g:"✕", title:"Not issued by HII",
+        body:"This batch is not signed by an identity root this page trusts — treat it as unproven." };
       if (incl === "r") return { s:"r", g:"✕", title:"Could not verify",
         body:"This record is not committed in the public transparency log — treat it as unproven." };
       if (idn === "r") return { s:"r", g:"✕", title:"Identity not resolved",
@@ -878,13 +948,19 @@
 
       const inclProven = incl === "g";
       const idProven = (result.kind !== "attestation") || idn === "g";
+      const issuerProven = (result.kind !== "anchor_batch") || iss === "g";
       // Spec §12: status resolution is a precondition for reporting VERIFIED.
       const notWithdrawn = wdn === "g";
       const inconclusive = incl === "a" || idn === "a" || wdn === "a";
-      const recordProven = inclProven && idProven && notWithdrawn && !inconclusive;
+      const recordProven = inclProven && idProven && issuerProven && notWithdrawn && !inconclusive;
+
+      // A batch is HII's own statement about a set of anchors. It names no work
+      // and no creator, so the wording below would claim too much.
+      if (recordProven && result.kind === "anchor_batch") return { s:"g", g:"✓", title:"Anchor batch in the log",
+        body:"This batch of document anchors is signed and published in the public log. Its time is stated by HII and is not independently witnessed. It does not certify any work or creator." };
 
       if (recordProven) {
-        const consistentBody = "This record is signed, published in the public log, and tied to a real creator. Your file is a consistent copy of the certified work, not the exact certified bytes. " + SIMILARITY_INFO;
+        const consistentBody = safe`This record is signed, published in the public log, and tied to a real creator. Your file is a consistent copy of the certified work, not the exact certified bytes. ${SIMILARITY_INFO}`;
         if (fileKind === "exact") return { s:"g", g:"✓", title:"Authentic",
           body:"This record is signed, published in the public log, and tied to a real creator — and your file is a byte-exact match of the certified work." };
         if (fileKind === "fuzzy0") return { s:"g", g:"✓", title:"Verified record — a consistent copy", body: consistentBody };
@@ -900,6 +976,7 @@
       const missing = [];
       if (!inclProven) missing.push("log inclusion");
       if (result.kind === "attestation" && !idProven) missing.push("creator identity");
+      if (!issuerProven) missing.push("the issuer");
       if (!notWithdrawn) missing.push("withdrawal status");
       const because = inconclusive ? " (the log could not be reached — this is inconclusive, not a failure)" : "";
       return { s:"a", g:"◈", title:"Signature valid — not fully verified",
@@ -909,28 +986,23 @@
     function renderResults(result, checks) {
       const hero = computeHero(result, checks);
       const now = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-      let html = `<div class="verdict ${hero.s} reveal">
+      const cells = checks.map((c, i) =>
+        safe`<div class="cell reveal"><div class="rail-col"><div class="link ${c.state}">${i + 1}</div></div>
+          <div class="kcard ${c.state}">${c.html}</div></div>`);
+      return safe`<div class="verdict ${hero.s} reveal">
         <div class="glyph">${hero.g}</div>
         <div>
           <h2>${hero.title}</h2>
           <p>${hero.body}</p>
           <div class="meta">computed on your device · offline · ${now}</div>
         </div>
-      </div>`;
-
-      let cells = "";
-      checks.forEach((c, i) => {
-        cells += `<div class="cell reveal"><div class="rail-col"><div class="link ${c.state}">${i + 1}</div></div>` +
-          `<div class="kcard ${c.state}">${c.html}</div></div>`;
-      });
-      html += `<div class="result">${cells}</div>`;
-      return html;
+      </div><div class="result">${cells}</div>`;
     }
 
     btn.addEventListener("click", async () => {
       const leaf = document.getElementById("leaf").value.trim();
       if (!leaf) {
-        output.innerHTML = `<div class="err-box"><b>No record to verify.</b> Open this page from a work’s “Verify” link.</div>`;
+        showError("No record to verify.", "Open this page from a work’s “Verify” link.");
         return;
       }
       const file = mediaEl.files[0];
@@ -943,7 +1015,7 @@
       // the verifier and the read path).
       const baseUrl = document.getElementById("baseurl").value.trim() || window.location.origin;
 
-      output.innerHTML = `<p class="status" style="margin-top:24px">Verifying…</p>`;
+      showProgress("Verifying…");
       let extractNote = null;
       try {
         // Exact hash needs the RAW file bytes; fuzzy needs the extracted text.
@@ -953,7 +1025,7 @@
         if (file) {
           rawB64 = await fileToBase64(file);
           try {
-            output.innerHTML = `<p class="status" style="margin-top:24px">Reading your file locally…</p>`;
+            showProgress("Reading your file locally…");
             textB64 = utf8ToBase64(await extractText(file));
           } catch (e) {
             extractNote = String((e && e.message) || e);
@@ -967,7 +1039,7 @@
         raw.textContent = JSON.stringify(result, null, 2);
 
         if (result.error) {
-          output.innerHTML = `<div class="err-box"><b>Error:</b> ${result.error}</div>`;
+          showError("Error:", result.error);
           return;
         }
 
@@ -975,7 +1047,7 @@
         let inc = null;
         const wantInclusion = indexStr !== "" && origin && vkey;
         if (wantInclusion) {
-          output.innerHTML = `<p class="status" style="margin-top:24px">Checking the public log…</p>`;
+          showProgress("Checking the public log…");
           try {
             inc = JSON.parse(await cocVerifyInclusion(leaf, Number(indexStr), baseUrl, origin, vkey));
           } catch (e) {
@@ -987,7 +1059,7 @@
         let id = null;
         const wantIdentity = result.kind === "attestation" && bindingIdxStr !== "" && idRoot && origin && vkey;
         if (wantIdentity) {
-          output.innerHTML = `<p class="status" style="margin-top:24px">Resolving creator identity…</p>`;
+          showProgress("Resolving creator identity…");
           try {
             id = JSON.parse(await cocVerifyIdentity(leaf, Number(bindingIdxStr), baseUrl, origin, vkey, idRoot));
           } catch (e) {
@@ -1000,7 +1072,7 @@
         let st = null;
         const wantStatus = Boolean(origin && vkey && idRoot);
         if (wantStatus) {
-          output.innerHTML = `<p class="status" style="margin-top:24px">Checking whether HII has withdrawn this record…</p>`;
+          showProgress("Checking whether HII has withdrawn this record…");
           try {
             st = JSON.parse(await cocResolveStatus(leaf, baseUrl, origin, vkey, idRoot));
           } catch (e) {
@@ -1014,6 +1086,10 @@
           const fc = fileCard(result.content, extractNote);
           checks.push({ key: "file", state: fc.state, fileKind: fc.fileKind, html: fc.html });
         }
+        if (result.kind === "anchor_batch") {
+          const isc = issuerCard(result.anchor_batch, idRoot);
+          checks.push({ key: "issuer", state: isc.state, html: isc.html });
+        }
         const ic = inclusionCard(inc, wantInclusion);
         checks.push({ key: "published", state: ic.state, html: ic.html });
         const sc = statusCard(st, wantStatus);
@@ -1024,9 +1100,9 @@
         }
 
         raw.textContent = JSON.stringify({ leaf: result, inclusion: inc, identity: id, status: st }, null, 2);
-        output.innerHTML = renderResults(result, checks);
+        show(renderResults(result, checks));
       } catch (e) {
-        output.innerHTML = `<div class="err-box"><b>Error:</b> ${e}</div>`;
+        showError("Error:", e);
       }
     });
   </script>
